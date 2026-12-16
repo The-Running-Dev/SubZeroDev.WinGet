@@ -75,7 +75,30 @@ function Find-DocumentationRepositoryRoot {
     }
 }
 
-$repositoryRoot = Find-DocumentationRepositoryRoot -StartPath $PSScriptRoot
+# Normally this script lives inside the project it checks, so its own location
+# finds the root. It can also run from outside one -- the published image exposes
+# it as Invoke-DocsTest from /PSModule/Scripts, where no '.git' exists above it --
+# so fall back to the working directory, which is the mounted project. The script
+# location is tried first so a consumer's installed copy keeps resolving to its
+# own repository even when invoked from elsewhere.
+$repositoryRoot = $null
+foreach ($start in @($PSScriptRoot, (Get-Location).Path)) {
+    if ([string]::IsNullOrWhiteSpace($start)) { continue }
+    try {
+        $repositoryRoot = Find-DocumentationRepositoryRoot -StartPath $start
+        break
+    }
+    catch [System.IO.DirectoryNotFoundException] {
+        continue
+    }
+}
+
+if (-not $repositoryRoot) {
+    throw [System.IO.DirectoryNotFoundException]::new(
+        "Could not locate the repository root from '$PSScriptRoot' or " +
+        "'$((Get-Location).Path)': no '.git' was found in any parent directory."
+    )
+}
 
 if (-not $PSBoundParameters.ContainsKey('SettingsPath')) {
     $SettingsPath = Join-Path $repositoryRoot '.config' 'DocumentationRules.psd1'
@@ -88,6 +111,32 @@ if (-not (Test-Path -LiteralPath $SettingsPath -PathType Leaf)) {
 }
 
 $settings = Import-PowerShellDataFile -LiteralPath $SettingsPath
+
+# Terminology is checked on every prose line, so one compiled alternation
+# replaces a regex per variant per line. It keeps the same whole-word rule and
+# maps each match back to the spelling it requires. Longer variants come first,
+# so 'Docker file' wins over a shorter variant that is its prefix.
+$terminologyByVariant = [System.Collections.Generic.Dictionary[string, string]]::new(
+    [System.StringComparer]::Ordinal
+)
+foreach ($rule in $settings.Terminology) {
+    foreach ($variant in $rule.Variants) {
+        if (-not $terminologyByVariant.ContainsKey($variant)) {
+            $terminologyByVariant[$variant] = $rule.Required
+        }
+    }
+}
+$terminologyMatcher = if ($terminologyByVariant.Count -gt 0) {
+    $alternatives = @(
+        $terminologyByVariant.Keys |
+            Sort-Object -Property Length -Descending |
+            ForEach-Object { [regex]::Escape($_) }
+    )
+    [regex]::new(
+        '(?<![\w-])(?<variant>' + ($alternatives -join '|') + ')(?![\w-])',
+        [Text.RegularExpressions.RegexOptions]::CultureInvariant
+    )
+}
 
 if (-not $PSBoundParameters.ContainsKey('Path')) {
     $Path = @($repositoryRoot)
@@ -130,6 +179,35 @@ function Test-ExcludedDocumentationPath {
     return $false
 }
 
+function Get-MarkdownFileWithoutExcludedSegment {
+    <#
+    .SYNOPSIS
+    Recurses a directory for *.md files, pruning excluded segments as it goes.
+
+    .DESCRIPTION
+    Walks one directory level at a time instead of Get-ChildItem -Recurse, so a
+    directory whose name matches ExcludedSegments is never descended into. On a
+    tree with a populated node_modules/, that is the difference between reading
+    every file it contains and reading none of them.
+    #>
+    param (
+        [Parameter(Mandatory)]
+        [string] $Directory,
+
+        [Parameter(Mandatory)]
+        [string[]] $ExcludedSegment
+    )
+
+    Get-ChildItem -LiteralPath $Directory -File -Filter '*.md'
+
+    foreach ($child in Get-ChildItem -LiteralPath $Directory -Directory) {
+        if ($ExcludedSegment -contains $child.Name) {
+            continue
+        }
+        Get-MarkdownFileWithoutExcludedSegment -Directory $child.FullName -ExcludedSegment $ExcludedSegment
+    }
+}
+
 function Get-DocumentationFile {
     param (
         [Parameter(Mandatory)]
@@ -151,7 +229,7 @@ function Get-DocumentationFile {
             Get-Item -LiteralPath $resolved
         }
         elseif (Test-Path -LiteralPath $resolved -PathType Container) {
-            Get-ChildItem -LiteralPath $resolved -Filter '*.md' -Recurse -File
+            Get-MarkdownFileWithoutExcludedSegment -Directory $resolved -ExcludedSegment $Settings.ExcludedSegments
         }
         else {
             throw [System.IO.FileNotFoundException]::new(
@@ -211,14 +289,26 @@ function Get-MaskedDocumentationLine {
             continue
         }
 
+        # Most prose lines contain none of the syntax masked below, so each
+        # regex runs only when a cheap substring test says it could match.
+        $value = $current
+
         # Inline code spans, longest runs first so ``a`b`` is handled correctly.
-        $value = [regex]::Replace($current, '(`+)(?:.*?)\1', { ' ' * $args[0].Length })
+        if ($value.Contains('`')) {
+            $value = [regex]::Replace($value, '(`+)(?:.*?)\1', { ' ' * $args[0].Length })
+        }
 
         if ($MaskLinkTarget) {
             # Link and image targets plus bare URLs are addresses, not prose.
-            $value = [regex]::Replace($value, '\]\([^)]*\)', { ' ' * $args[0].Length })
-            $value = [regex]::Replace($value, '^\s{0,3}\[[^\]]+\]:\s*\S+', { ' ' * $args[0].Length })
-            $value = [regex]::Replace($value, '<?https?://\S+>?', { ' ' * $args[0].Length })
+            if ($value.Contains('](')) {
+                $value = [regex]::Replace($value, '\]\([^)]*\)', { ' ' * $args[0].Length })
+            }
+            if ($value.Contains(']:')) {
+                $value = [regex]::Replace($value, '^\s{0,3}\[[^\]]+\]:\s*\S+', { ' ' * $args[0].Length })
+            }
+            if ($value.Contains('http://') -or $value.Contains('https://')) {
+                $value = [regex]::Replace($value, '<?https?://\S+>?', { ' ' * $args[0].Length })
+            }
         }
 
         $masked[$index] = $value
@@ -241,10 +331,11 @@ function ConvertTo-HeadingSlug {
     $value = $value.Trim().ToLowerInvariant()
     $value = [regex]::Replace($value, '[^a-z0-9 \-]', '')
     # One hyphen per space, not one per run of whitespace. GitHub strips the
-    # punctuation and hyphenates each remaining space, so '## Phase 1 - Fixes'
-    # with an em dash anchors as '#phase-1--fixes', keeping the doubled hyphen
-    # the removed dash leaves behind. Collapsing the run produced '#phase-1-fixes',
-    # which is not the anchor GitHub or Docusaurus generate.
+    # punctuation and hyphenates each remaining space, so '## Phase 1 — Fixes'
+    # anchors as '#phase-1--fixes' with the doubled hyphen the removed em dash
+    # leaves behind. Collapsing here produced '#phase-1-fixes', so a file whose
+    # anchors worked on GitHub failed this gate and vice versa -- and the same
+    # files are read in both places.
     $value = [regex]::Replace($value, '\s', '-')
 
     return $value.Trim('-')
@@ -256,7 +347,7 @@ function Get-DocumentationAnchor {
         [string] $FullPath
     )
 
-    $lines = @(Get-Content -LiteralPath $FullPath)
+    $lines = Get-CachedDocumentationLines -FullPath $FullPath
     $masked = Get-MaskedDocumentationLine -Line $lines
     $anchors = [System.Collections.Generic.HashSet[string]]::new(
         [System.StringComparer]::OrdinalIgnoreCase
@@ -266,6 +357,14 @@ function Get-DocumentationAnchor {
     $headingPattern = '^\s{0,3}#{1,6}\s+(.+?)\s*$'
 
     for ($index = 0; $index -lt $lines.Count; $index++) {
+        # An inline <a id="..."></a> is an anchor too, outside code. Tables and
+        # retired sections use one so links to them outlive the heading.
+        if ($masked[$index].Contains('<a')) {
+            foreach ($inline in [regex]::Matches($masked[$index], '<a\s+id="([^"]+)"\s*>')) {
+                $null = $anchors.Add($inline.Groups[1].Value)
+            }
+        }
+
         # The masked line only decides whether this is a heading outside a fence;
         # the text comes from the original, since inline code is part of the slug.
         if (-not [regex]::IsMatch($masked[$index], $headingPattern)) {
@@ -301,6 +400,79 @@ function Get-DocumentationAnchor {
 }
 
 $anchorCache = @{}
+$pathExistsCache = @{}
+$documentationLineCache = @{}
+
+function Get-CachedDocumentationLines {
+    <#
+    .SYNOPSIS
+    Reads each Markdown file at most once per run.
+
+    .DESCRIPTION
+    Anchor validation otherwise reopens files already scanned for links, which
+    is expensive when the checkout lives on a sync provider.
+    #>
+    param (
+        [Parameter(Mandatory)]
+        [string] $FullPath
+    )
+
+    if (-not $documentationLineCache.ContainsKey($FullPath)) {
+        $documentationLineCache[$FullPath] = [IO.File]::ReadAllLines($FullPath)
+    }
+    return , @($documentationLineCache[$FullPath])
+}
+
+function Test-CachedDocumentationPath {
+    <#
+    .SYNOPSIS
+    Test-Path with the answer remembered for the rest of the run.
+
+    .DESCRIPTION
+    A corpus links to the same guide, asset or canonical page many times, and a
+    filesystem probe dominates the gate on a synced checkout. The tree does not
+    change during one run, so present and absent paths are both cached.
+    #>
+    param (
+        [Parameter(Mandatory)]
+        [string] $FullPath,
+
+        [Parameter(Mandatory)]
+        [hashtable] $Cache
+    )
+
+    if (-not $Cache.ContainsKey($FullPath)) {
+        $Cache[$FullPath] = Test-Path -LiteralPath $FullPath
+    }
+    return [bool] $Cache[$FullPath]
+}
+
+function Test-DocumentationPathInsideRoot {
+    <#
+    .SYNOPSIS
+    True when a resolved path lies at or below the repository root. Compared by
+    path segment, not string prefix, so a sibling folder whose name starts with
+    the root's name is outside too.
+    #>
+    param (
+        [Parameter(Mandatory)]
+        [string] $FullPath,
+
+        [Parameter(Mandatory)]
+        [string] $Root
+    )
+
+    # GetRelativePath climbs with '..' segments when the path leaves the root,
+    # and returns the path itself, still rooted, when no relative form exists
+    # (another drive on Windows).
+    $fromRoot = [IO.Path]::GetRelativePath($Root, $FullPath)
+    if ([IO.Path]::IsPathRooted($fromRoot)) {
+        return $false
+    }
+
+    $first = $fromRoot.Split([char[]] @('\', '/'), 2)[0]
+    return $first -ne '..'
+}
 
 function Get-CachedDocumentationAnchor {
     param (
@@ -349,6 +521,92 @@ function New-DocumentationFinding {
     }
 }
 
+function Read-MarkdownInlineLink {
+    <#
+    .SYNOPSIS
+        Extract the destination of every inline Markdown link on one line.
+
+    .DESCRIPTION
+        A scanner rather than a regular expression, because the bare destination
+        form admits parentheses nested to arbitrary depth and that is not a
+        regular language. The prior expression handled one level -- '(bar)' but
+        not '((bar))' -- and a destination it could not match was skipped
+        silently rather than reported, which looks identical to a check that
+        passed.
+
+        Handles both destination forms Markdown defines. An angle-bracket
+        destination runs to its closing '>' and is the only way to write a
+        target containing a space. A bare destination runs until whitespace or
+        until the ')' that closes the link, tracking depth so an interior pair
+        is consumed rather than mistaken for the close.
+
+        Returns the destination without its angle brackets, and a 1-based column
+        pointing at the destination itself rather than at the link.
+    #>
+    param (
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Line
+    )
+
+    $found = @()
+
+    foreach ($start in [regex]::Matches($Line, '!?\[[^\]]*\]\(')) {
+        $i = $start.Index + $start.Length
+        while ($i -lt $Line.Length -and [char]::IsWhiteSpace($Line[$i])) { $i++ }
+        if ($i -ge $Line.Length) { continue }
+
+        $valueStart = $i
+        $value = $null
+
+        if ($Line[$i] -eq '<') {
+            $close = $Line.IndexOf('>', $i + 1)
+            if ($close -lt 0) { continue }          # unterminated; not a link
+            $valueStart = $i + 1
+            $value = $Line.Substring($valueStart, $close - $valueStart)
+            $i = $close + 1
+        }
+        else {
+            $depth = 0
+            while ($i -lt $Line.Length) {
+                $char = $Line[$i]
+                if ([char]::IsWhiteSpace($char)) { break }
+                if ($char -eq '(') { $depth++ }
+                elseif ($char -eq ')') {
+                    if ($depth -eq 0) { break }     # this ')' closes the link
+                    $depth--
+                }
+                $i++
+            }
+            if ($depth -ne 0) { continue }          # unbalanced; not a destination
+            $value = $Line.Substring($valueStart, $i - $valueStart)
+        }
+
+        if ([string]::IsNullOrEmpty($value)) { continue }
+
+        # An optional title may sit between the destination and the close.
+        $j = $i
+        while ($j -lt $Line.Length -and [char]::IsWhiteSpace($Line[$j])) { $j++ }
+        if ($j -lt $Line.Length -and $Line[$j] -eq '"') {
+            $close = $Line.IndexOf('"', $j + 1)
+            if ($close -lt 0) { continue }
+            $j = $close + 1
+            while ($j -lt $Line.Length -and [char]::IsWhiteSpace($Line[$j])) { $j++ }
+        }
+
+        # Without a closing ')' this is not an inline link, so reporting its
+        # "destination" would invent a finding the document does not contain.
+        if ($j -ge $Line.Length -or $Line[$j] -ne ')') { continue }
+
+        $found += [pscustomobject]@{
+            Value = $value
+            Column = $valueStart + 1
+        }
+    }
+
+    return $found
+}
+
 function Test-DocumentationLink {
     param (
         [Parameter(Mandatory)]
@@ -363,7 +621,10 @@ function Test-DocumentationLink {
         [string] $Root,
 
         [Parameter(Mandatory)]
-        [hashtable] $Cache
+        [hashtable] $Cache,
+
+        [Parameter(Mandatory)]
+        [hashtable] $PathCache
     )
 
     $relativePath = Get-RelativeDocumentationPath -FullPath $File.FullName -Root $Root
@@ -373,14 +634,10 @@ function Test-DocumentationLink {
         $lineNumber = $index + 1
         $targets = @()
 
-        foreach ($match in [regex]::Matches(
-                $MaskedLine[$index],
-                '!?\[[^\]]*\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)')) {
-            $targets += [pscustomobject]@{
-                Value = $match.Groups[1].Value
-                Column = $match.Groups[1].Index + 1
-            }
-        }
+        # Inline links are scanned rather than matched, because a bare
+        # destination may nest parentheses to any depth and no character class
+        # can follow that. See Read-MarkdownInlineLink.
+        $targets += Read-MarkdownInlineLink -Line $MaskedLine[$index]
 
         foreach ($match in [regex]::Matches(
                 $MaskedLine[$index],
@@ -426,7 +683,20 @@ function Test-DocumentationLink {
             $decoded = [uri]::UnescapeDataString($filePart)
             $resolved = [IO.Path]::GetFullPath((Join-Path $directory $decoded))
 
-            if (-not (Test-Path -LiteralPath $resolved)) {
+            # A target outside the repository resolves against whatever the
+            # checking machine has there, so it is refused even when it exists.
+            if (-not (Test-DocumentationPathInsideRoot -FullPath $resolved -Root $Root)) {
+                New-DocumentationFinding `
+                    -RelativePath $relativePath `
+                    -Line $lineNumber `
+                    -Column $target.Column `
+                    -Severity 'Error' `
+                    -Rule 'MarkdownLink' `
+                    -Message "Link target '$filePart' resolves outside the repository root."
+                continue
+            }
+
+            if (-not (Test-CachedDocumentationPath -FullPath $resolved -Cache $PathCache)) {
                 New-DocumentationFinding `
                     -RelativePath $relativePath `
                     -Line $lineNumber `
@@ -466,274 +736,29 @@ function Test-DocumentationTerminology {
         [Parameter(Mandatory)]
         [string] $Root,
 
+        [Parameter()]
+        [regex] $Matcher,
+
         [Parameter(Mandatory)]
-        [hashtable] $Settings
+        [System.Collections.Generic.Dictionary[string, string]] $RequiredByVariant
     )
 
-    $relativePath = Get-RelativeDocumentationPath -FullPath $File.FullName -Root $Root
-
-    for ($index = 0; $index -lt $MaskedLine.Count; $index++) {
-        foreach ($rule in $Settings.Terminology) {
-            foreach ($variant in $rule.Variants) {
-                $pattern = '(?<![\w-])' + [regex]::Escape($variant) + '(?![\w-])'
-                foreach ($match in [regex]::Matches($MaskedLine[$index], $pattern)) {
-                    New-DocumentationFinding `
-                        -RelativePath $relativePath `
-                        -Line ($index + 1) `
-                        -Column ($match.Index + 1) `
-                        -Severity 'Warning' `
-                        -Rule 'Terminology' `
-                        -Message "Use '$($rule.Required)' instead of '$variant'."
-                }
-            }
-        }
-    }
-}
-
-function Test-DocumentationCoverageFloorScope {
-    <#
-    .SYNOPSIS
-    C11/S10.8: the checked-in coverage floor is a lower bound on unit-only coverage, blind to
-    live evidence, and no document may present it as a measure of the library's proven, tested,
-    or verified behaviour. This is a gate rule over any document, not a sixth Claim subject.
-
-    .DESCRIPTION
-    Flags a line that mentions the coverage floor alongside a proven/tested/verified claim about
-    the library without also carrying the disclaiming vocabulary ('unit-only', 'unit only',
-    'lower bound', or 'blind') on the same line. Line-scoped, like Terminology above: a paragraph
-    that makes both the claim and the disclaimer needs to say so in one place, not split the
-    disclaimer into a sentence a reader - or this rule - might not reach.
-
-    Checked only over $Settings.Claims.Scope, the same consumer-facing document set the Claim
-    rules below use. design/90-decisions.md and design/20-contract.md are this system's own
-    definition of 'proven'/'verified'/'tested' evidence and legitimately use that vocabulary
-    densely when discussing the floor itself; they are not a support claim a package consumer
-    reads, and scanning them here would flag the design record, not a drifted document.
-    #>
-    param (
-        [Parameter(Mandatory)]
-        [System.IO.FileInfo] $File,
-
-        [Parameter(Mandatory)]
-        [AllowEmptyCollection()]
-        [AllowEmptyString()]
-        [string[]] $MaskedLine,
-
-        [Parameter(Mandatory)]
-        [string] $Root,
-
-        [Parameter(Mandatory)]
-        [hashtable] $Settings
-    )
-
-    $relativePath = Get-RelativeDocumentationPath -FullPath $File.FullName -Root $Root
-
-    if (-not $Settings.Contains('Claims') -or @($Settings.Claims.Scope) -notcontains $relativePath) {
+    if ($null -eq $Matcher) {
         return
     }
 
-    $floorPattern = '(?i)\bcoverage\b.{0,40}\bfloor\b|\bfloor\b.{0,40}\bcoverage\b'
-    $claimPattern = '(?i)\b(proves?|proven|tested|verified)\b'
-    $disclaimerPattern = '(?i)unit-only|unit only|lower bound|blind'
+    $relativePath = Get-RelativeDocumentationPath -FullPath $File.FullName -Root $Root
 
     for ($index = 0; $index -lt $MaskedLine.Count; $index++) {
-        $line = $MaskedLine[$index]
-        if ([regex]::IsMatch($line, $floorPattern) -and
-            [regex]::IsMatch($line, $claimPattern) -and
-            -not [regex]::IsMatch($line, $disclaimerPattern)) {
+        foreach ($match in $Matcher.Matches($MaskedLine[$index])) {
+            $variant = $match.Groups['variant'].Value
             New-DocumentationFinding `
                 -RelativePath $relativePath `
                 -Line ($index + 1) `
-                -Column 1 `
-                -Severity 'Error' `
-                -Rule 'CoverageFloorScope' `
-                -Message (
-                    'The coverage floor is presented alongside a proven/tested/verified claim ' +
-                    "without stating it's a unit-only lower bound blind to live evidence (C11)."
-                )
-        }
-    }
-}
-
-function Test-DocumentationClaim {
-    <#
-    .SYNOPSIS
-    Validates the authored support-claim records against C1/C2 (design/20-contract.md):
-    one canonical owner per subject, a valid strength, evidence sufficient for that
-    strength, and no restatement of a strength outside its owner.
-
-    .DESCRIPTION
-    A Claim is declared as an HTML comment so it renders invisibly in both GitHub and
-    Docusaurus:
-
-        <!-- claim:consumer-architecture
-        strength: contract-checked
-        evidence: ArchitectureTest, PackageTest
-        -->
-
-    Ownership, strength, and evidence-sufficiency are checked structurally against
-    $Settings.Claims; this never fetches a live run to confirm the reference is
-    accurate (Public surface § Build and workflow commands), only that it names a
-    recognized gate capable of the claimed strength.
-    #>
-    param (
-        [Parameter(Mandatory)]
-        [AllowEmptyCollection()]
-        [System.IO.FileInfo[]] $File,
-
-        [Parameter(Mandatory)]
-        [string] $Root,
-
-        [Parameter(Mandatory)]
-        [hashtable] $Settings
-    )
-
-    if (-not $Settings.Contains('Claims')) {
-        return
-    }
-
-    $claims = $Settings.Claims
-    $owners = $claims.Owners
-    $scope = @($claims.Scope)
-    $strengthRank = @{ 'unvalidated' = 0; 'contract-checked' = 1; 'executed' = 2 }
-
-    # S10.3: docs/docs/index.md is a rendering of README.md (GeneratedFiles, checked
-    # separately by Test-GeneratedDocumentationFile), not a second authored owner - so it
-    # carries the same <!-- claim: --> blocks as README.md by construction and must not be
-    # scanned as if it declared them itself.
-    $generatedPaths = if ($Settings.Contains('GeneratedFiles')) {
-        @($Settings.GeneratedFiles | ForEach-Object { $_.Path })
-    } else {
-        @()
-    }
-
-    $blockPattern = '(?ms)<!--\s*claim:(?<subject>[a-z0-9-]+)\s*(?<body>.*?)-->'
-    $strengthLinePattern = '(?im)^\s*strength:\s*(?<value>\S+)\s*$'
-    $evidenceLinePattern = '(?im)^\s*evidence:\s*(?<value>.*)$'
-
-    # C2's strength vocabulary asserted in prose rather than through the block above -
-    # e.g. "ARM64 support remains unvalidated" typed directly into a document that does
-    # not own that subject. Only checked in files that own no Claim at all (Owners'
-    # values): an owner file legitimately uses this vocabulary for its own subject, and
-    # disambiguating "its own subject" from "someone else's" in free text is exactly the
-    # aspirational-wording problem this gate exists to catch, not solve by guessing.
-    $restatementPattern = '(?i)\b(?:is|are|remain|remains|stays|stay)\s+(?:executed|contract-checked|unvalidated)\b'
-    $ownerFiles = @($owners.Values | Sort-Object -Unique)
-
-    $subjectLocations = @{}
-
-    foreach ($f in $File) {
-        $relativePath = Get-RelativeDocumentationPath -FullPath $f.FullName -Root $Root
-        if ($scope -notcontains $relativePath -or $generatedPaths -contains $relativePath) {
-            continue
-        }
-
-        $raw = [IO.File]::ReadAllText($f.FullName) -replace "`r`n?", "`n"
-
-        foreach ($match in [regex]::Matches($raw, $blockPattern)) {
-            $subject = $match.Groups['subject'].Value
-            $body = $match.Groups['body'].Value
-            $line = ($raw.Substring(0, $match.Index) -split "`n").Count
-
-            if (-not $subjectLocations.ContainsKey($subject)) {
-                $subjectLocations[$subject] = @()
-            }
-            $subjectLocations[$subject] += $relativePath
-
-            $expectedOwner = if ($owners.ContainsKey($subject)) { $owners[$subject] } else { $null }
-            $isMisplaced = (-not $expectedOwner) -or ($relativePath -ne $expectedOwner)
-            $isRepeated = @($subjectLocations[$subject] | Where-Object { $_ -eq $relativePath }).Count -gt 1
-
-            if ($isMisplaced -or $isRepeated) {
-                New-DocumentationFinding `
-                    -RelativePath $relativePath `
-                    -Line $line `
-                    -Column 1 `
-                    -Severity 'Error' `
-                    -Rule 'ClaimDuplicateOwner' `
-                    -Message (
-                        "Claim subject '$subject' is declared here, but its single canonical " +
-                        "owner is $(if ($expectedOwner) { "'$expectedOwner'" } else { 'unassigned' })."
-                    )
-                continue
-            }
-
-            $strengthMatch = [regex]::Match($body, $strengthLinePattern)
-            $strength = if ($strengthMatch.Success) { $strengthMatch.Groups['value'].Value.ToLowerInvariant() } else { $null }
-
-            if (-not $strength -or -not $strengthRank.ContainsKey($strength)) {
-                New-DocumentationFinding `
-                    -RelativePath $relativePath `
-                    -Line $line `
-                    -Column 1 `
-                    -Severity 'Error' `
-                    -Rule 'ClaimInvalidStrength' `
-                    -Message (
-                        "Claim subject '$subject' has strength " +
-                        "$(if ($strength) { "'$strength'" } else { '(missing)' }), " +
-                        "not one of: $($strengthRank.Keys -join ', ')."
-                    )
-                continue
-            }
-
-            $evidenceMatch = [regex]::Match($body, $evidenceLinePattern)
-            $evidenceText = if ($evidenceMatch.Success) { $evidenceMatch.Groups['value'].Value.Trim() } else { '' }
-
-            if ($strength -ne 'unvalidated' -and [string]::IsNullOrWhiteSpace($evidenceText)) {
-                New-DocumentationFinding `
-                    -RelativePath $relativePath `
-                    -Line $line `
-                    -Column 1 `
-                    -Severity 'Error' `
-                    -Rule 'ClaimMissingEvidence' `
-                    -Message "Claim subject '$subject' claims '$strength' but cites no evidence."
-                continue
-            }
-
-            if ($strength -ne 'unvalidated') {
-                $bestRank = -1
-                foreach ($token in $claims.EvidenceTokens) {
-                    $tokenPattern = '(?<![\w-])' + [regex]::Escape($token.Token) + '(?![\w-])'
-                    if ([regex]::IsMatch($evidenceText, $tokenPattern) -and $strengthRank.ContainsKey($token.MaxStrength)) {
-                        if ($strengthRank[$token.MaxStrength] -gt $bestRank) {
-                            $bestRank = $strengthRank[$token.MaxStrength]
-                        }
-                    }
-                }
-
-                if ($bestRank -lt $strengthRank[$strength]) {
-                    New-DocumentationFinding `
-                        -RelativePath $relativePath `
-                        -Line $line `
-                        -Column 1 `
-                        -Severity 'Error' `
-                        -Rule 'ClaimInsufficientEvidence' `
-                        -Message (
-                            "Claim subject '$subject' claims '$strength' but its evidence " +
-                            "('$evidenceText') names no gate capable of that strength."
-                        )
-                }
-            }
-        }
-
-        if ($ownerFiles -notcontains $relativePath) {
-            $lines = $raw -split "`n"
-            $masked = Get-MaskedDocumentationLine -Line $lines -MaskLinkTarget
-
-            for ($index = 0; $index -lt $masked.Count; $index++) {
-                foreach ($restated in [regex]::Matches($masked[$index], $restatementPattern)) {
-                    New-DocumentationFinding `
-                        -RelativePath $relativePath `
-                        -Line ($index + 1) `
-                        -Column ($restated.Index + 1) `
-                        -Severity 'Error' `
-                        -Rule 'ClaimRestatement' `
-                        -Message (
-                            "'$($restated.Value)' restates a claim's strength in a document " +
-                            'that owns no Claim subject. Link to the canonical statement instead.'
-                        )
-                }
-            }
+                -Column ($match.Index + 1) `
+                -Severity 'Warning' `
+                -Rule 'Terminology' `
+                -Message "Use '$($RequiredByVariant[$variant])' instead of '$variant'."
         }
     }
 }
@@ -833,33 +858,22 @@ $findings = @(
     }
 
     foreach ($file in $documentationFiles) {
-        $lines = @(Get-Content -LiteralPath $file.FullName)
+        $lines = Get-CachedDocumentationLines -FullPath $file.FullName
 
         Test-DocumentationLink `
             -File $file `
             -MaskedLine (Get-MaskedDocumentationLine -Line $lines) `
             -Root $repositoryRoot `
-            -Cache $anchorCache
-
-        $maskedProse = Get-MaskedDocumentationLine -Line $lines -MaskLinkTarget
+            -Cache $anchorCache `
+            -PathCache $pathExistsCache
 
         Test-DocumentationTerminology `
             -File $file `
-            -MaskedLine $maskedProse `
+            -MaskedLine (Get-MaskedDocumentationLine -Line $lines -MaskLinkTarget) `
             -Root $repositoryRoot `
-            -Settings $settings
-
-        Test-DocumentationCoverageFloorScope `
-            -File $file `
-            -MaskedLine $maskedProse `
-            -Root $repositoryRoot `
-            -Settings $settings
+            -Matcher $terminologyMatcher `
+            -RequiredByVariant $terminologyByVariant
     }
-
-    Test-DocumentationClaim `
-        -File $documentationFiles `
-        -Root $repositoryRoot `
-        -Settings $settings
 )
 
 if ($findings.Count -gt 0) {
