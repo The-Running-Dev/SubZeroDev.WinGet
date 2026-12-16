@@ -240,7 +240,12 @@ function ConvertTo-HeadingSlug {
     $value = [regex]::Replace($value, '[`*_~]', '')
     $value = $value.Trim().ToLowerInvariant()
     $value = [regex]::Replace($value, '[^a-z0-9 \-]', '')
-    $value = [regex]::Replace($value, '\s+', '-')
+    # One hyphen per space, not one per run of whitespace. GitHub strips the
+    # punctuation and hyphenates each remaining space, so '## Phase 1 - Fixes'
+    # with an em dash anchors as '#phase-1--fixes', keeping the doubled hyphen
+    # the removed dash leaves behind. Collapsing the run produced '#phase-1-fixes',
+    # which is not the anchor GitHub or Docusaurus generate.
+    $value = [regex]::Replace($value, '\s', '-')
 
     return $value.Trim('-')
 }
