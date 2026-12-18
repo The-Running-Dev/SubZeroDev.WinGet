@@ -38,6 +38,17 @@
     Passed through to New-EntraObservationApp.ps1. Off by default for the same reason
     named there: the first run should show the actual consent prompt.
 
+.PARAMETER ExistingAppId
+    The Application (client) id of a resource app registration created by hand in the
+    Entra portal (Application ID URI api://<id>, one exposed scope named -ScopeName).
+    Skips step 1 - no Microsoft Graph sign-in - for tenants whose sign-in policy
+    (for example Security Defaults) blocks the Microsoft Graph Command Line Tools app.
+    Requires -TenantId. -Remove leaves a hand-made registration for you to delete in
+    the portal.
+
+.PARAMETER TenantId
+    The tenant id (GUID) that owns -ExistingAppId. Required with it.
+
 .PARAMETER SourceName
     Passed through to Register-ObservationSource.ps1 and, with -LaunchSandbox, to
     New-SandboxHarness.ps1.
@@ -107,6 +118,10 @@ param(
 
     [switch] $PreAuthorizeWinGetClient,
 
+    [guid] $ExistingAppId,
+
+    [guid] $TenantId,
+
     [string] $SourceName = 'FC24FC25Observation',
 
     [string] $CertificateSubject = 'winget-observation.local',
@@ -135,6 +150,14 @@ $ErrorActionPreference = 'Stop'
 
 if ($RunSearch -and $LaunchSandbox) {
     throw '-RunSearch and -LaunchSandbox are mutually exclusive - the Sandbox bootstrap runs its own search inside the Sandbox instead.'
+}
+
+if ($PSBoundParameters.ContainsKey('ExistingAppId') -ne $PSBoundParameters.ContainsKey('TenantId')) {
+    throw '-ExistingAppId and -TenantId must be given together.'
+}
+$manualApp = $PSBoundParameters.ContainsKey('ExistingAppId')
+if ($manualApp -and $PreAuthorizeWinGetClient) {
+    throw '-PreAuthorizeWinGetClient edits the app registration through Graph and cannot be combined with -ExistingAppId; add the pre-authorized client in the portal instead.'
 }
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -193,7 +216,12 @@ function Remove-ObservationHarness {
         }
     }
 
-    & "$PSScriptRoot\New-EntraObservationApp.ps1" -OutputPath $configPath -DisplayName $DisplayName -Remove -Force
+    if ($state.PSObject.Properties['AppRegistrationManual'] -and $state.AppRegistrationManual) {
+        Write-Warning "The app registration was created by hand: delete it in the Entra portal (App registrations > $DisplayName)."
+        if (Test-Path $configPath) { Remove-Item $configPath -Force }
+    } else {
+        & "$PSScriptRoot\New-EntraObservationApp.ps1" -OutputPath $configPath -DisplayName $DisplayName -Remove -Force
+    }
 
     Remove-Item $statePath -Force
     Write-Host ''
@@ -227,6 +255,7 @@ function Initialize-Harness {
         SourceName                   = $SourceName
         CertificateSubject           = $CertificateSubject
         EndpointProcessId            = $null
+        AppRegistrationManual        = $manualApp
         HostsEntryAdded              = $false
         HostsEntryLine               = $null
         TrustedCertificateThumbprint = $null
@@ -234,9 +263,22 @@ function Initialize-Harness {
     }
 
     Write-Host '== Step 1/5: Entra app registration =='
-    & "$PSScriptRoot\New-EntraObservationApp.ps1" `
-        -DisplayName $DisplayName -ScopeName $ScopeName -OutputPath $configPath `
-        -PreAuthorizeWinGetClient:$PreAuthorizeWinGetClient -Force:$Force | Out-Null
+    if ($manualApp) {
+        Write-Host "Using the hand-made registration $ExistingAppId in tenant $TenantId (no Graph sign-in)."
+        [ordered]@{
+            AppId         = "$ExistingAppId"
+            TenantId      = "$TenantId"
+            Resource      = "api://$ExistingAppId"
+            Scope         = $ScopeName
+            PreAuthorized = $false
+            Manual        = $true
+            CreatedAt     = (Get-Date).ToUniversalTime().ToString('o')
+        } | ConvertTo-Json | Set-Content -Path $configPath -Encoding utf8
+    } else {
+        & "$PSScriptRoot\New-EntraObservationApp.ps1" `
+            -DisplayName $DisplayName -ScopeName $ScopeName -OutputPath $configPath `
+            -PreAuthorizeWinGetClient:$PreAuthorizeWinGetClient -Force:$Force | Out-Null
+    }
 
     Write-Host ''
     Write-Host '== Step 2/5: information endpoint (own elevated process) =='
