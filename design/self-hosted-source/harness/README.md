@@ -35,6 +35,17 @@ WAM consent prompt itself is never automated - that is the observation, not setu
 ./Initialize-ObservationHarness.ps1 -Remove -Force  # tear down everything it created
 ```
 
+If the tenant's sign-in policy (for example Security Defaults) blocks the Microsoft
+Graph Command Line Tools sign-in step 1 needs, create the resource app by hand in the
+Entra portal (single tenant, Application ID URI `api://<appId>`, one exposed scope named
+`Access`) and pass it in; step 1 then makes no Graph call:
+
+```powershell
+./Initialize-ObservationHarness.ps1 -RunSearch -ExistingAppId <appId> -TenantId <tenantId>
+```
+
+`-Remove -Force` leaves a hand-made registration for you to delete in the portal.
+
 Then record the outcome with `New-ObservationRecord.ps1` (step 6 below) as usual. The
 rest of this section documents the individual steps it wires together - read it if the
 quick path fails partway, or to run a step in isolation.

@@ -173,6 +173,12 @@ function New-ObservationApp {
         Oauth2PermissionScopes = @($scope)
     }
 
+    # Graph rejects a pre-authorized client whose scope is created in the same request
+    # ("Permission Id that cannot be found"), so the scope is created first and the
+    # pre-authorization follows as a second update. -ErrorAction Stop: a failed update
+    # must not leave the script reporting a registration that was never configured.
+    Update-MgApplication -ApplicationId $app.Id -IdentifierUris @($resource) -Api $apiSettings -ErrorAction Stop
+
     if ($PreAuthorizeWinGetClient) {
         Write-Host "Pre-authorizing the fixed WinGet client id ($script:WinGetFixedClientId) for scope '$ScopeName'..."
         $apiSettings['PreAuthorizedApplications'] = @(
@@ -181,9 +187,8 @@ function New-ObservationApp {
                 DelegatedPermissionIds = @($scopeId)
             }
         )
+        Update-MgApplication -ApplicationId $app.Id -Api $apiSettings -ErrorAction Stop
     }
-
-    Update-MgApplication -ApplicationId $app.Id -IdentifierUris @($resource) -Api $apiSettings
 
     $sp = Get-MgServicePrincipal -Filter "appId eq '$($app.AppId)'"
     if (-not $sp) {
