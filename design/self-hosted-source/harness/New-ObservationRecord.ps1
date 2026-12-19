@@ -111,7 +111,7 @@ if ((Test-Path $filePath) -and -not $Force) {
 $lines = [System.Collections.Generic.List[string]]::new()
 $lines.Add("# $Question observation - $dateStamp")
 $lines.Add('')
-$lines.Add("Recorded per [`fc24-fc25-observation-plan.md`](../fc24-fc25-observation-plan.md) `` Recording an observation``.")
+$lines.Add('Recorded per [`fc24-fc25-observation-plan.md`](../fc24-fc25-observation-plan.md), "Recording an observation".')
 $lines.Add('')
 $lines.Add("**Outcome:** $Outcome")
 $lines.Add('')
