@@ -1,122 +1,116 @@
 # Brief — A self-hosted, owner-controlled WinGet source
 
-> **DRAFT — awaiting maintainer approval.** A brief is authored or explicitly approved by the
-> maintainer, never originated by a model. This draft transcribes decisions the maintainer made on
-> 2026-08-29, each recorded in `design/90-decisions.md` with its rejected alternatives. Approving
-> the pull request that introduces this file is the explicit approval
-> `design/proposals/self-hosted-repository/handoff-to-opus.md` requires. **Nothing downstream of it
-> — design, contract, slices, implementation — may begin until that approval lands.**
+> **Reset 2026-12-19.** The 2026-08-29 draft of this brief carried a definition of done built for a
+> multi-operator production service: proven rollback and backup restore, served-hash and signature
+> verification, a publicly trusted certificate with renewal, failure drills, and a disposable-client
+> run as a gate. The maintainer rejected that scale; the decision, with its rejected alternatives, is
+> `design/90-decisions.md` § *The self-hosted source is `rewinged` plus a manifests directory*.
+> This file is the smaller brief that decision produced. As before, a brief is the maintainer's
+> document, not a model's: approving the pull request that carries it is the explicit approval.
 
 This is a **second, parallel design sequence**. It does not amend, renumber, or weaken the active
 v0.2 sequence in `design/00-brief.md` and its siblings, and it is authored by hand rather than
 through the kit commands, because those commands hard-code the `design/*.md` paths and would
-destroy the v0.2 documents. See the 2026-08-29 decision *The parallel design sequence is
-hand-authored* for why, and what that costs.
+destroy the v0.2 documents (2026-08-29 decision *The parallel design sequence is hand-authored*).
 
 ## Problem
 
-Distributing software to my own Windows machines currently has no owner-controlled path. Today the
-only options are the public `winget` and `msstore` sources, which cannot carry anything of mine, or
-manual installer copying, which has no version metadata, no upgrade path, and no integrity check.
-Observably:
+Distributing software to my own Windows machines has no owner-controlled path. The public `winget`
+and `msstore` sources cannot carry anything of mine; manual installer copying has no version
+metadata, no upgrade path, and no integrity check. The published guidance for a private WinGet source
+assumes Azure Functions and Cosmos DB, which is a recurring cost and an operational surface out of
+proportion to one maintainer.
 
-- First-party installers I build have no discoverable home. Getting one onto a machine is a manual
-  file transfer, and getting a *newer* one onto that machine is the same transfer again, with
-  nothing recording which version is installed or that a newer one exists.
-- Public packages I depend on are only as available as their upstream. A package pulled, renamed, or
-  re-signed upstream breaks the machines that expected it, with no local copy to fall back to.
-- The published guidance for a private WinGet source assumes Azure Functions and Cosmos DB. That is
-  a recurring cost and an operational surface out of proportion to a single maintainer's needs.
-
-The result: I cannot install my own software the same way I install everything else, and I cannot
-insulate the packages I depend on from upstream changes.
+I want my first-party installers, and a few curated copies of public packages, installable and
+upgradable through `winget` like everything else, from a source I run myself.
 
 ## Who it is for
 
-Me, as the maintainer, and only me — my own Windows machines, enrolled in my own Entra tenant. This
-is personal infrastructure, not a product, not multi-tenant, and not something a third party is
-expected to deploy. That framing is what licenses several of the non-goals below.
+Me, only — my own Windows machines, enrolled in my own Entra tenant. Personal infrastructure, not a
+product, not multi-tenant, not something a third party deploys. That framing is what licenses the
+small scope below. It is **not** for consumers of the `SubZeroDev.WinGet` library; nothing here
+changes what they get.
 
-It is **not** for consumers of the `SubZeroDev.WinGet` library. Nothing here changes what they get.
+## The approach
+
+Run [`rewinged`](https://github.com/jantari/rewinged), the existing self-hosted WinGet REST source
+server, as it is. It already reads ordinary WinGet manifests from a directory, serves or internalizes
+installers, serves HTTPS, and enforces Entra ID. This repository adds only what `rewinged` does not
+come with: the manifests, one pinned-release configuration, the tenant step that makes Entra work with
+the stock WinGet client, and the notes that keep those from being rediscovered.
+
+Manifests are checked with WinGet's own `winget validate` before they are committed. WinGet itself
+checks each installer's SHA-256 at install time, so this repository does not re-verify served bytes.
+TLS is supplied by a fronting service such as Cloudflare in deployment and by a self-signed
+certificate locally; no publicly trusted certificate, renewal procedure, or ACME arrangement is owned
+here.
 
 ## Non-goals
 
-The binding list. Everything here is out of scope for every agent, permanently, until this file
-changes.
+The binding list. Everything here is out of scope for every agent until this file changes.
 
-- **Any change to the `SubZeroDev.WinGet` public API surface.** Specifically, the library does not
-  gain `AuthenticationArguments`, `AuthenticationMode`, or any other Entra ID surface under this
-  brief. The consequence is accepted and stated: the library cannot connect to this source. See
-  *Definition of done*, which requires that limitation be documented rather than hidden.
-- **Any change to the service/client/COM layering**, or to the library's build, packaging, or
-  release pipeline.
-- **Owning, vendoring, forking, wrapping, or re-implementing `rewinged`.** It is an external,
-  independently deployed runtime, pinned by release. Its bugs are upstream, not this repository's.
-- **Serving packages from the library.** The repository holds declarative manifests, deployment
-  configuration, operations documentation, and validation scripts. No service source, no runtime
-  behaviour.
-- **Installer binaries or private keys in Git.** Manifests are reviewable, versioned metadata and
-  belong in Git. Binaries and secrets do not, under any justification.
-- **Anything in the v0.2 sequence.** `design/00-brief.md`, `10-design.md`, `20-contract.md`,
-  `30-slices.md`, the S-series slice numbering, and the tracker mirror in `design/state/` are
-  untouched by this work. A slice here never carries an `S<n>` id.
-- **Multi-tenant, multi-user, or third-party-deployable operation.** No tenant isolation, no
-  role model, no supportability commitment to anyone else.
-- **`winget configure`/DSC, `PackageManagerSettings`, and TLS certificate pinning** — already out of
-  scope per `SPECIFICATION.md` §10, restated here so it is not relitigated in a new context.
-- **A CI-hosted or cloud-hosted feed.** The host is owned hardware. Eliminating cloud cost is a
-  premise of this brief, not an open question.
+- **Any change to the `SubZeroDev.WinGet` public API surface.** The library gains no
+  `AuthenticationArguments`, `AuthenticationMode`, or other Entra ID surface under this brief. The
+  consequence is accepted and must be documented, not hidden: the library cannot connect to this
+  source.
+- **Any change to the service/client/COM layering**, or to the library's build, packaging, or release
+  pipeline.
+- **Owning, vendoring, forking, wrapping, or re-implementing `rewinged`.** It is external,
+  independently deployed, and pinned by release. Its bugs are upstream.
+- **Serving packages from the library.** The repository holds manifests, configuration, and notes —
+  no service source and no runtime behaviour.
+- **Installer binaries or private keys in Git.** Manifests belong in Git; binaries and secrets do not.
+- **Anything in the v0.2 sequence.** `design/00-brief.md` through `30-slices.md`, the S-series
+  numbering, and `design/state/` are untouched. A slice here never carries an `S<n>` id.
+- **Multi-tenant, multi-user, or third-party-deployable operation.**
+- **Backup, restore, rollback, and certificate-renewal machinery.** One user, rebuildable host,
+  manifests in Git. If a first-party installer turns out not to be rebuildable from source, that
+  reopens backup as its own decision; it is not designed in advance.
+- **A verification layer over WinGet's.** No served-hash scripts, no signature-verification pipeline,
+  no evidence records and gates beyond the CI manifest check.
+- **Unattended or SYSTEM use of this source.** The WinGet client's authenticator refuses to run as
+  SYSTEM; no host configuration changes that.
+- **`winget configure`/DSC, `PackageManagerSettings`, and TLS certificate pinning** — out of scope per
+  `SPECIFICATION.md` §10.
+- **A CI-hosted or cloud-hosted feed.** The host is owned hardware or a home server behind a front.
 
 ## Definition of done
 
-Reaching all five steps of the deployment progression in
-`design/proposals/self-hosted-repository/context.md` — operational and published, not merely proven
-locally. Every item below is *recorded evidence*, not an assertion:
-
-- A **pinned** `rewinged` release runs on the home server, its release artifact verified against
-  upstream, with a rollback copy of the previous pinned release preserved and its restoration
-  proven at least once.
-- The source is registered **explicitly**, so it cannot silently compete with `winget` or `msstore`
-  during ordinary commands, and that non-competition is demonstrated rather than assumed.
-- Every manifest passes `winget validate`. Every installer carries a SHA-256 hash in its manifest,
-  verified against the served artifact. Code signatures are verified wherever the installer format
-  and publisher make them available, and the cases where they do not are listed.
-- Both package classes are present and installable: at least one first-party/private installer, and
-  at least one curated mirror of a public package.
-- `winget.exe` on a **disposable** Windows client — Windows Sandbox or equivalent, never the
-  maintainer workstation — completes source registration, refresh, search, show, install, upgrade,
-  and removal against the explicit source, and the run is recorded.
-- The endpoint is reachable over public HTTPS with a **publicly trusted** certificate, and
-  Microsoft Entra ID authentication is enforced. An unauthenticated request is **refused**, and that
-  refusal is recorded — a source that has never rejected anything is not known to be guarded.
-- Failure behaviour is recorded for each of: an expired or untrusted certificate, a missing
-  artifact, a stopped service, and an unauthorised request.
-- Recovery is **proven, not designed**: a first-party installer is restored from the offsite backup,
-  a manifest revision is rolled back, and a clean client installs successfully after the restore.
-- The library's inability to connect to this source is stated in `docs/` as a known limitation with
-  its reason, so a reader cannot mistake absence for oversight.
-- Certificate renewal has either executed once unattended or has a recorded, exercised procedure —
-  an unrenewed certificate is the most likely way this source silently dies.
+1. A pinned `rewinged` release runs from one checked-in configuration, locally first and then on the
+   home server.
+2. Manifests for at least one first-party package and one mirrored public package live in Git, and
+   every manifest passes `winget validate` in CI.
+3. The source is registered with WinGet as `Explicit`, and an unqualified `winget` operation does not
+   consult it.
+4. Entra ID is enforced, using the stock WinGet client's fixed client id pre-authorized on the
+   resource app, as observed on 2026-12-19 (`observations/2026-12-19-fc25.md`). An unauthenticated
+   request is refused.
+5. Both packages install, upgrade, and uninstall through `winget` from the registered source.
+6. The deployed endpoint works through the fronting service: the `Authorization` header reaches
+   `rewinged`, and search responses are not served stale from a cache. **This is an assumption, not
+   a verified fact, until the deployment slice observes it.**
+7. `docs/` states that `SubZeroDev.WinGet` cannot connect to this source, and why.
+8. *Optional, last, and not a gate:* a clean-client check — registration and one install in Windows
+   Sandbox or a VM that has never seen the source.
 
 ## Environment
 
-Single maintainer. The host is a home server or NAS on a residential connection; the certificate is
-issued over ACME DNS-01, because inbound port 80 is not assumed to be available. Clients are my own
-Windows machines, enrolled in my own Microsoft Entra tenant, plus a disposable Windows Sandbox
-client used for every validation that would otherwise mutate a real machine.
+- Host: a home server or NAS, behind Cloudflare or an equivalent that terminates trusted TLS. Not a
+  public cloud VM.
+- Clients: my own Windows machines, in my own Entra tenant. Development is primarily on macOS; WinGet
+  checks run on Windows.
+- Runtime: `rewinged`, pre-1.0, so the release is pinned and options may change between releases.
 
-Primary development happens on macOS. Unlike the library, most of this work — manifests, deployment
-configuration, documentation — is platform-neutral and authorable there; only the client-side
-validation requires Windows, and it requires a *disposable* Windows client specifically.
+## Assumptions to verify, not facts
 
-`rewinged` is pre-1.0 by its own statement, so its configuration, output, and behaviour may change
-between releases. Every adoption pins a release, verifies its artifact, validates the upgrade on
-the disposable client before the host, and keeps the previous release recoverable.
+- `winget validate` is the right validation command and is available where CI runs it.
+- The fronting service passes `Authorization` unchanged and does not cache authenticated `POST`
+  responses such as `/manifestSearch`.
+- `rewinged` validates tokens as well as accepting them; its README does not say how. The 2026-12-19
+  observation used an endpoint that decodes claims without verifying signatures.
+- A first-party installer can be rebuilt from source, which is the only reason backup is out.
 
 ## Lifespan
 
-Maintained for years, as personal infrastructure that other machines depend on for software they
-cannot otherwise get. It is not published, not supported for anyone else, and carries no
-compatibility promise — but it is expected to keep working unattended, which is why certificate
-renewal, backup restoration, and rollback are definition-of-done items rather than later
-improvements.
+Lives as long as the maintainer wants a private source. Retired by deleting the repository assets;
+nothing compiles against them and no published contract references them.
