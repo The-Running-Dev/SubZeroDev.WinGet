@@ -1,5 +1,10 @@
 # Observation plan — FC24 and FC25
 
+> **Status 2026-12-19.** FC25 was run and is **positive** (`observations/2026-12-19-fc25.md`). FC24
+> is no longer a stop condition: the 2026-12-19 decision made the clean-client check the optional last
+> slice (FS7 in [`30-slices.md`](30-slices.md)). The text below is the original plan, kept for the
+> steps and the harness; where it says slicing waits for either observation, that no longer applies.
+
 This is a plan, not evidence and not a design document. It exists because
 [`20-contract.md`](20-contract.md) rows FC24 and FC25 and
 [`10-design.md`](10-design.md) § *Open questions* state that slicing does not begin until both are
